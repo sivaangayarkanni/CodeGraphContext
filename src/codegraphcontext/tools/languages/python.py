@@ -457,15 +457,38 @@ class PythonTreeSitterParser:
                     args.append(arg_text)
         return args
 
-    def _record_call(self, call_node, enclosing_caller, calls):
+    def _record_call(self, call_node, enclosing_caller, calls, enclosing_function=None):
+        """
+        Record a function call node.
+        
+        Args:
+            call_node: The tree-sitter call node
+            enclosing_caller: The immediate caller function name (for nested calls like f1(f2()))
+            calls: List to append call records to
+            enclosing_function: The enclosing function definition (for proper context)
+            
+        Returns:
+            The name of the called function
+        """
         function_node = call_node.child_by_field_name("function")
         if not function_node:
             return None
 
         called_name = self._extract_call_name(function_node)
+        
+        # BUG-002/003 FIX: Determine proper context for nested calls
+        # For nested calls like f1(f2(f3())), we want:
+        # - f1 called by <module> or enclosing function
+        # - f2 called by f1
+        # - f3 called by f2
         if enclosing_caller:
-            context = (enclosing_caller, "nested_call", call_node.start_point[0] + 1)
+            # This is a nested call - the caller is the parent call function
+            context = (enclosing_caller, "function", call_node.start_point[0] + 1)
+        elif enclosing_function:
+            # Called from within a function definition
+            context = (enclosing_function, "function", call_node.start_point[0] + 1)
         else:
+            # Module-level or class-level call
             context = self._get_parent_context(call_node)
 
         calls.append(
@@ -485,19 +508,56 @@ class PythonTreeSitterParser:
         )
         return called_name
 
-    def _walk_call_tree(self, node, enclosing_caller, calls):
+    def _walk_call_tree(self, node, enclosing_caller, calls, enclosing_function=None):
+        """
+        Recursively walk the AST to find all function calls, including nested ones.
+        
+        BUG-002/003 FIX: This method now properly tracks nested calls to create
+        correct Function→Function CALLS edges instead of only <module>→Function edges.
+        
+        For example, in `result = f1(f2(f3(10)))`:
+        - f1 is called by <module> (or enclosing function if inside a function)
+        - f2 is called by f1 (enclosing_caller=f1)
+        - f3 is called by f2 (enclosing_caller=f2)
+        
+        Args:
+            node: Current tree-sitter node being walked
+            enclosing_caller: Name of the function that contains this call (for nested calls)
+            calls: List accumulating all discovered calls
+            enclosing_function: Name of the function definition we're inside (if any)
+        """
         if node is None:
             return
+        
+        # Track when we enter a function definition to update enclosing_function
+        if node.type == "function_definition":
+            name_node = node.child_by_field_name('name')
+            if name_node:
+                func_name = self._get_node_text(name_node)
+                body_node = node.child_by_field_name('body')
+                if body_node:
+                    # Walk the function body with this function as the enclosing context
+                    self._walk_call_tree(body_node, None, calls, func_name)
+            return
+            
         if node.type == "call":
-            called_name = self._record_call(node, enclosing_caller, calls)
+            # Record this call with its proper caller context
+            called_name = self._record_call(node, enclosing_caller, calls, enclosing_function)
+            
             if called_name:
+                # Walk the arguments of this call
+                # Any calls found in arguments are called BY this function
                 arguments_node = node.child_by_field_name("arguments")
                 if arguments_node:
                     for child in arguments_node.children:
-                        self._walk_call_tree(child, called_name, calls)
+                        # BUG FIX: Pass called_name as enclosing_caller so nested calls
+                        # are properly attributed to this function, not to <module>
+                        self._walk_call_tree(child, called_name, calls, enclosing_function)
             return
+            
+        # Continue walking other node types
         for child in node.children:
-            self._walk_call_tree(child, enclosing_caller, calls)
+            self._walk_call_tree(child, enclosing_caller, calls, enclosing_function)
 
     def _find_calls(self, root_node):
         calls = []
